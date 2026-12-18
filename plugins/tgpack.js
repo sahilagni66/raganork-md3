@@ -27,8 +27,8 @@ const MAX_ANIMATED_HARD_BYTES = 1024 * 1024;
 const BATCH_SIZE = 4;
 const FETCH_TIMEOUT_MS = 30000;
 const FFMPEG_BIN = process.env.FFMPEG_PATH || "ffmpeg";
-const DEFAULT_TGS_SIZE = 320;
-const DEFAULT_TGS_FPS = 15;
+const DEFAULT_TGS_SIZE = 512;
+const DEFAULT_TGS_FPS = 18;
 const KAPPA = 0.5522847498307936;
 const DEG2RAD = Math.PI / 180;
 
@@ -1994,9 +1994,9 @@ async function convertTgsToWebp(tgsBuffer, tempDir, options = {}) {
   }
 
   const steps = [
-    { fps: baseFps, quality: options.quality ?? 60, stride: 1 },
-    { fps: baseFps, quality: 38, stride: 1 },
-    { fps: Math.max(6, Math.round(baseFps * 0.75)), quality: 25, stride: 4 / 3 },
+    { fps: baseFps, quality: options.quality ?? 72, stride: 1 },
+    { fps: baseFps, quality: 55, stride: 1 },
+    { fps: Math.max(8, Math.round(baseFps * 0.75)), quality: 40, stride: 4 / 3 },
   ];
 
   const id = crypto.randomUUID();
@@ -2057,6 +2057,7 @@ const STATIC_FILTER =
 
 /**
  * Convert static image buffer (webp/png/jpg) to 512x512 WebP using FFmpeg (no ImageMagick needed).
+ * Tries the highest quality first and steps down only if the result exceeds WhatsApp's size limit.
  */
 async function convertImageToWebp(imageBuffer, tempDir, ext = "png") {
   const id = crypto.randomUUID();
@@ -2064,16 +2065,23 @@ async function convertImageToWebp(imageBuffer, tempDir, ext = "png") {
   const outPath = path.join(tempDir, `${id}_out.webp`);
   try {
     await fs.writeFile(inPath, imageBuffer);
-    await spawnFfmpeg([
-      "-y",
-      "-i", inPath,
-      "-vf", STATIC_FILTER,
-      "-vcodec", "libwebp",
-      "-lossless", "0",
-      "-q:v", "75",
-      outPath,
-    ]);
-    return await fs.readFile(outPath);
+    let bestBuffer = null;
+    for (const quality of [90, 82, 72]) {
+      await spawnFfmpeg([
+        "-y",
+        "-i", inPath,
+        "-vf", STATIC_FILTER,
+        "-vcodec", "libwebp",
+        "-lossless", "0",
+        "-q:v", String(quality),
+        "-compression_level", "6",
+        outPath,
+      ]);
+      const buf = await fs.readFile(outPath);
+      bestBuffer = buf;
+      if (buf.length <= MAX_STATIC_BYTES) break;
+    }
+    return bestBuffer;
   } finally {
     await fs.unlink(inPath).catch(() => {});
     await fs.unlink(outPath).catch(() => {});
@@ -2089,9 +2097,9 @@ async function convertVideoToWebp(videoBuffer, tempDir, ext = "webm") {
   const outPath = path.join(tempDir, `${id}_out.webp`);
 
   const steps = [
-    { fps: 15, q: 55 },
-    { fps: 12, q: 35 },
-    { fps: 10, q: 22 },
+    { fps: 24, q: 68 },
+    { fps: 20, q: 50 },
+    { fps: 15, q: 32 },
   ];
 
   try {
@@ -2254,13 +2262,37 @@ function extractPackName(input) {
   return match ? match[1] : null;
 }
 
-function resolveAuthorAndPack(telegramTitle) {
+/**
+ * Parses an optional inline pack override from the text following the Telegram link.
+ * Format: "packname" or "packname;author" (same separator as STICKER_DATA).
+ * Returns null when no override text is present.
+ */
+function extractPackOverride(input) {
+  if (!input || typeof input !== "string") return null;
+  const stripped = input
+    .replace(/(?:https?:\/\/)?(?:t\.me|telegram\.me|telegram\.dog)\/(?:addstickers|addemoji)\/[a-zA-Z0-9_]+/gi, "")
+    .trim();
+  if (!stripped) return null;
+  const [name, author] = stripped.split(";");
+  const cleanName = (name || "").trim();
+  const cleanAuthor = (author || "").trim();
+  if (!cleanName && !cleanAuthor) return null;
+  return { name: cleanName, author: cleanAuthor };
+}
+
+function resolveAuthorAndPack(telegramTitle, override = null) {
   const [forcedPack, forcedAuthor] = String(config.STICKER_DATA || "").split(";");
   const forced = Boolean(config.FORCE_STICKER_DATA);
   const botName = String(config.BOT_INFO || "").split(";")[0] || config.BOT_NAME || "Raganork";
   return {
-    packName: (forced && forcedPack ? forcedPack : telegramTitle) || EXIF_PACK_DEFAULT,
-    publisher: (forced && forcedAuthor ? forcedAuthor : botName) || "Raganork",
+    packName:
+      (override && override.name) ||
+      (forced && forcedPack ? forcedPack : telegramTitle) ||
+      EXIF_PACK_DEFAULT,
+    publisher:
+      (override && override.author) ||
+      (forced && forcedAuthor ? forcedAuthor : botName) ||
+      "Raganork",
   };
 }
 
@@ -2434,9 +2466,9 @@ Module(
   {
     name: "tgpack",
     pattern: "tgpack ?(.*)",
-    desc: `Convert Telegram sticker/emoji packs to WhatsApp packs (auto-split > ${MAX_PACK_SIZE}, native JS TGS support).`,
+    desc: `Convert Telegram sticker/emoji packs to WhatsApp packs (auto-split > ${MAX_PACK_SIZE}, native JS TGS support). Optional custom pack name: append "packname;author".`,
     use: "utility",
-    usage: `${prefix}tgpack https://t.me/addstickers/PackName`,
+    usage: `${prefix}tgpack https://t.me/addstickers/PackName [packname;author]`,
   },
   async (message, match) => {
     const token = String(config.TELE_TOKEN || process.env.TELE_TOKEN || "").trim();
@@ -2450,9 +2482,10 @@ Module(
     const packName = extractPackName(rawInput);
     if (!packName) {
       return await message.sendReply(
-        `❌ Invalid link.\nUsage: \`${helpPrefix()}tgpack https://t.me/addstickers/PackName\``,
+        `❌ Invalid link.\nUsage: \`${helpPrefix()}tgpack https://t.me/addstickers/PackName [packname;author]\``,
       );
     }
+    const packOverride = extractPackOverride(rawInput);
 
     const status = await message.sendReply(`🔍 Fetching Telegram pack: *${packName}*...`);
     const updateStatus = async (text) => {
@@ -2472,7 +2505,7 @@ Module(
       const totalStickers = stickers.length;
       if (totalStickers === 0) throw new Error("Sticker pack is empty.");
 
-      const { packName: resolvedTitle, publisher } = resolveAuthorAndPack(data.result.title);
+      const { packName: resolvedTitle, publisher } = resolveAuthorAndPack(data.result.title, packOverride);
       const splits = calculateSplits(totalStickers);
       await fs.mkdir(tempDir, { recursive: true });
 
@@ -2601,5 +2634,7 @@ module.exports = {
   createStoreZip,
   calculateSplits,
   extractPackName,
+  extractPackOverride,
+  resolveAuthorAndPack,
   sendBaileysPack,
 };
