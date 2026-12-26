@@ -33,6 +33,7 @@ const ui = require("../core/ui");
 const fs = require("fs");
 const configStore = require("../core/config/store");
 const { resolveVoice } = require("../core/calls/voices");
+const { zoneName } = require("../core/timezone");
 const { adminAccessFor, adminAccessOverride, adminAccessGlobal, withAdminAccess } = require("../core/identity");
 const context = require("../core/context");
 const identity = require("../core/identity");
@@ -53,6 +54,13 @@ const isSecretKey = (key) => {
   const name = String(key).trim().toUpperCase();
   return PROTECTED_KEYS.includes(name) || /_(KEY|TOKEN|SECRET)$/.test(name);
 };
+
+// a short HTTP_KEY saves fine but every plugin page then refuses its callers
+function refusesKey(key, value) {
+  if (key.trim().toUpperCase() !== "HTTP_KEY" || !value) return false;
+  const { keyProblem } = require("../core/http-routes");
+  return Boolean(keyProblem(value));
+}
 
 const isGlobalKey = (key) => scopeOf(key.trim()) === "global";
 
@@ -118,13 +126,23 @@ Module(
         Lang.PROTECTED.format(key.trim().toUpperCase(), helpPrefix())
       );
     }
+    if (refusesKey(key, value)) {
+      return await message.sendReply(Lang.HTTP_KEY_SHORT.format(require("../core/http-routes").MIN_KEY_LENGTH));
+    }
     if (commandFor(key)) {
       return await message.sendReply(Lang.USE_VIA.format(helpPrefix() + commandFor(key), key.trim().toUpperCase()));
     }
 
-    if (isGlobalKey(key) && !(await hostOnly(message))) return;
+    const isTimezone = key.trim().toUpperCase() === "TZ";
+    if ((isTimezone || isGlobalKey(key)) && !(await hostOnly(message))) return;
 
     try {
+      if (isTimezone) {
+        if (!zoneName(value)) return await message.sendReply(Lang.TZ_INVALID.format(helpPrefix()));
+        await setVar("TZ", value);
+        const now = new Date().toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+        return await message.sendReply(Lang.TZ_SET.format(value, now));
+      }
       if (key.trim().toUpperCase() === "CALL_AI_VOICE") {
         const voice = resolveVoice(value);
         if (!voice) {
@@ -236,6 +254,9 @@ Module(
     const [key, ...valueParts] = input.split("=");
     const value = valueParts.join("=").trim();
     const trimmedKey = key.trim();
+    if (refusesKey(trimmedKey, value)) {
+      return await message.sendReply(Lang.HTTP_KEY_SHORT.format(require("../core/http-routes").MIN_KEY_LENGTH));
+    }
 
     try {
       if (!fs.existsSync("./config.env")) {

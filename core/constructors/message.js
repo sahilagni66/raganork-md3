@@ -30,11 +30,10 @@ const baileysPromise = loadBaileys()
 const Base = require("./base");
 let config = require("../../config");
 const ReplyMessage = require("./reply-message");
-const fs = require("fs");
 const { genThumb } = require("../helpers");
 const { forwardMessage } = require("../session/features/forward");
 const { sendStickerAudio, sendZap, isSpoiler, isZap, isStickerAudio } = require("../session/features/new-media");
-const { uniqueTempPath } = require("../helpers");
+const { uniqueTempPath, saveStream } = require("../helpers");
 
 class Message extends Base {
   constructor(client, data) {
@@ -325,7 +324,12 @@ class Message extends Base {
       }
     );
 
-    await this.client.relayMessage(this.jid, waMessage.message, {
+    const relayed = Object.assign(
+      Object.create(waMessage.message.groupStatusMessageV2.message),
+      waMessage.message
+    );
+
+    await this.client.relayMessage(this.jid, relayed, {
       messageId: waMessage.key.id,
       additionalNodes: [{ tag: "meta", attrs: { is_group_status: "true" } }],
     });
@@ -518,13 +522,7 @@ class Message extends Base {
       return buffer;
     } else {
       const stream = await downloadMediaMessage(this.data, "stream");
-      const writeStream = fs.createWriteStream(filename);
-      stream.pipe(writeStream);
-      await new Promise((resolve, reject) => {
-        writeStream.on("finish", resolve);
-        writeStream.on("error", reject);
-      });
-      return filename;
+      return await saveStream(stream, filename);
     }
   }
 

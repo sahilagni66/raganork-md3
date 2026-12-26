@@ -17,6 +17,37 @@ function unwrap(message) {
 
 const isSecretEnvelope = (msg) => Boolean(unwrap(msg?.message)?.secretEncryptedMessage);
 
+// an edit can name any message id, so the original must be from the same person
+function sameSender(a, b) {
+  if (Boolean(a?.fromMe) !== Boolean(b?.fromMe)) return false;
+  const ids = [b?.participant, b?.participantAlt].filter(Boolean);
+  if (!a?.participant || !ids.length) return true;
+  return ids.includes(a.participant) || ids.includes(a.participantAlt);
+}
+
+// a caption edit can arrive without the media fields
+function mergeEdit(original, edited) {
+  const before = unwrap(original) || {};
+  const merged = { ...edited };
+  for (const type of Object.keys(merged)) {
+    if (!before[type]?.mediaKey || !merged[type] || merged[type].mediaKey?.length) continue;
+    const { contextInfo, ...media } = before[type];
+    merged[type] = { ...media, ...merged[type] };
+  }
+  return merged;
+}
+
+const plainText = (message) => {
+  const content = unwrap(message);
+  return content?.conversation || content?.extendedTextMessage?.text;
+};
+
+// phones add a link's preview by editing the sent message
+function isPreviewEdit(original, edited) {
+  const text = plainText(edited);
+  return Boolean(text) && text === plainText(original);
+}
+
 const MAX_OWN_EDITS = 500;
 const ownEditsByBot = new WeakMap();
 const trackedSocks = new WeakSet();
@@ -59,4 +90,4 @@ function trackOwnEdits(bot) {
   };
 }
 
-module.exports = { isSecretEnvelope, trackOwnEdits, isOwnEdit };
+module.exports = { isSecretEnvelope, trackOwnEdits, isOwnEdit, sameSender, mergeEdit, isPreviewEdit };
